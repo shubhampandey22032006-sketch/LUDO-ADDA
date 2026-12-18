@@ -25,6 +25,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState(false);
   const [muted, setMuted] = useState(isMuted);
+  const [tilt, setTilt] = useState(true);
   const [now, setNow] = useState(() => Date.now());
   const [size, setSize] = useState(4);
   const [rule, setRule] = useState('classic');
@@ -224,7 +225,9 @@ export default function App() {
     : [];
   const die = inGame ? (room.dice ?? room.last_dice) : null;
   const turnMsg = !inGame ? '' : room.status === 'done'
-    ? `🎉 ${room.team ? (room.winner % 2 ? 'Green + Blue' : 'Red + Yellow') : (room.players.find(p => p.ci === room.winner)?.name ?? '')} jeet gaya!`
+    ? (room.team
+      ? `🎉 ${room.winner % 2 ? 'Green + Blue' : 'Red + Yellow'} jeet gaya!`
+      : `🏆 ${(room.ranks ?? []).map((c, i) => `${i + 1}. ${room.players.find(p => p.ci === c)?.name ?? COL[c]}`).join('   ')}`)
     : room.turn === myCi
       ? (room.dice ? `Pasa ${room.dice}, piece chuno` : 'Tumhari baari, pasa phenko')
       : `${turnPlayer?.name ?? COL[room.turn]} ki baari${turnPlayer?.is_bot ? ' (bot)' : ''}`;
@@ -237,6 +240,7 @@ export default function App() {
           {code && <span className={'live' + (live ? ' ok' : '')}>{live ? 'Live' : 'Reconnect ho raha hai'}</span>}
           {code && <span className="chip">Room {code}</span>}
           {code && <button className="ghost" onClick={reset}>Home</button>}
+          {inGame && <button className="ghost" aria-pressed={tilt} onClick={() => setTilt(t => !t)}>{tilt ? '3D on' : '3D off'}</button>}
           <button
             className="ghost"
             aria-label={muted ? 'Sound on karo' : 'Sound band karo'}
@@ -354,7 +358,7 @@ export default function App() {
       {inGame && (
         <section className="game">
           <div className="card stack">
-            <Board room={room} myCi={myCi} onMove={move} />
+            <div className={'board-wrap' + (tilt ? ' tilt' : '')}><Board room={room} myCi={myCi} onMove={move} /></div>
             {legal.length > 1 && (
               <div className="row" role="group" aria-label="Kaunsi piece chalni hai">
                 {legal.map(i => (

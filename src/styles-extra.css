@@ -65,3 +65,10 @@ input:disabled, button:disabled { cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   .die-anim { animation: none; }
 }
+
+/* 3D board: a single tilt on the board svg. No preserve-3d chain, so it never disappears. */
+.board-wrap { perspective: 1200px; display: grid; place-items: center; width: 100%; }
+.board-wrap .board { transition: transform 0.8s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.board-wrap.tilt .board { transform: rotateX(46deg); }
+.board .piece { cursor: default; }
+.board .piece.live { cursor: pointer; }
