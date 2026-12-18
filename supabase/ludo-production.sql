@@ -15,6 +15,7 @@ create table if not exists ludo_rooms (
   dice int,
   last_dice int,
   winner int,
+  ranks int[] not null default '{}',
   created_at timestamptz not null default now()
 );
 
@@ -59,6 +60,8 @@ create table if not exists ludo_reactions (
 -- Upgrades for a project that already ran the earlier version
 alter table ludo_players add column if not exists is_bot boolean not null default false;
 alter table ludo_players add column if not exists seen_at timestamptz not null default now();
+
+alter table ludo_rooms add column if not exists ranks int[] not null default '{}';
 
 create index if not exists ludo_messages_room_id on ludo_messages (room, id);
 
@@ -105,10 +108,14 @@ language sql immutable as $$
   select case p_size when 2 then array[0, 2] when 3 then array[0, 1, 2] else array[0, 1, 2, 3] end
 $$;
 
--- Next colour in turn order that has a player (wraps around).
+-- Next colour in turn order that still plays (finished players are skipped).
 create or replace function ludo_next(p_room text, p_ci int) returns int
 language sql stable security definer set search_path = public as $$
-  select coalesce(min(ci) filter (where ci > p_ci), min(ci)) from ludo_players where room = p_room
+  select coalesce(
+    (select min(p.ci) from ludo_players p join ludo_rooms r on r.code = p.room
+      where p.room = p_room and p.ci > p_ci and not (p.ci = any(r.ranks))),
+    (select min(p.ci) from ludo_players p join ludo_rooms r on r.code = p.room
+      where p.room = p_room and not (p.ci = any(r.ranks))))
 $$;
 
 create or replace function ludo_is_host(p_room text, p_pid text) returns boolean
@@ -120,41 +127,54 @@ language sql stable security definer set search_path = public as $$
   )
 $$;
 
--- One move: capture, win check and turn change. Only other functions call this.
+-- One move: capture, bonus chance, ranking and turn change. Only other functions call this.
+-- Bonus chance: a six, capturing a piece, or bringing a piece home.
 create or replace function ludo_apply(p_room text, p_ci int, p_idx int, p_d int) returns void
 language plpgsql security definer set search_path = public as $$
 declare
-  v_cur int; v_new int; v_st int; v_a int; v_team boolean; v_won boolean;
+  v_cur int; v_new int; v_st int; v_a int; v_hits int := 0;
+  v_team boolean; v_self boolean; v_won boolean; v_bonus boolean;
+  v_ranks int[]; v_last int;
 begin
   select pos into v_cur from ludo_pieces where room = p_room and ci = p_ci and idx = p_idx;
   v_new := case when v_cur < 0 then 0 else v_cur + p_d end;
   update ludo_pieces set pos = v_new where room = p_room and ci = p_ci and idx = p_idx;
 
-  -- absolute track cell of this piece (0-51); -1 when in base or home lane
   v_st := case p_ci when 0 then 1 when 1 then 14 when 2 then 27 else 40 end;
   v_a := case when v_new between 0 and 50 then (v_st + v_new) % 52 else -1 end;
-  select team into v_team from ludo_rooms where code = p_room;
+  select team, ranks into v_team, v_ranks from ludo_rooms where code = p_room;
 
-  -- capture opponents sitting on a non-safe track cell
   if v_a >= 0 and v_a not in (1, 14, 27, 40, 9, 22, 35, 48) then
     update ludo_pieces set pos = -1
      where room = p_room and ci <> p_ci and (not v_team or ci % 2 <> p_ci % 2)
        and pos between 0 and 50
        and ((case ci when 0 then 1 when 1 then 14 when 2 then 27 else 40 end) + pos) % 52 = v_a;
+    get diagnostics v_hits = row_count;
   end if;
 
-  -- win: all pieces home (in team mode, the teammate must be home too)
-  v_won := not exists (select 1 from ludo_pieces where room = p_room and ci = p_ci and pos <> 56)
-       and (not v_team or not exists (select 1 from ludo_pieces where room = p_room and ci = (p_ci + 2) % 4 and pos <> 56));
+  v_self := not exists (select 1 from ludo_pieces where room = p_room and ci = p_ci and pos <> 56);
+  v_bonus := p_d = 6 or v_hits > 0 or v_new = 56;
 
-  if v_won then
-    update ludo_rooms set status = 'done', winner = p_ci, dice = null where code = p_room;
-  else
-    -- a six gives the same player another roll
-    update ludo_rooms set dice = null,
-      turn = case when p_d = 6 then p_ci else ludo_next(p_room, p_ci) end
-     where code = p_room;
+  if v_team then
+    v_won := v_self and not exists (select 1 from ludo_pieces where room = p_room and ci = (p_ci + 2) % 4 and pos <> 56);
+    if v_won then
+      update ludo_rooms set status = 'done', winner = p_ci, dice = null where code = p_room;
+      return;
+    end if;
+  elsif v_self and not (p_ci = any(v_ranks)) then
+    v_ranks := array_append(v_ranks, p_ci);
+    v_bonus := false;
+    if array_length(v_ranks, 1) >= 3 then
+      -- the last player still playing is automatically 4th
+      select ci into v_last from ludo_players where room = p_room and not (ci = any(v_ranks)) limit 1;
+      v_ranks := array_append(v_ranks, v_last);
+      update ludo_rooms set ranks = v_ranks, status = 'done', winner = v_ranks[1], dice = null where code = p_room;
+      return;
+    end if;
   end if;
+
+  update ludo_rooms set ranks = v_ranks, dice = null where code = p_room;
+  update ludo_rooms set turn = case when v_bonus then p_ci else ludo_next(p_room, p_ci) end where code = p_room;
 end $$;
 
 -- ============ 5. Game functions called from the app ============
@@ -317,7 +337,7 @@ begin
   if not found or r.status <> 'done' then raise exception 'Abhi game khatam nahi hua'; end if;
   if not ludo_is_host(p_room, p_pid) then raise exception 'Sirf host dobara khel shuru kar sakta hai'; end if;
   update ludo_pieces set pos = -1 where room = p_room;
-  update ludo_rooms set status = 'play', winner = null, dice = null, last_dice = null,
+  update ludo_rooms set status = 'play', winner = null, ranks = '{}', dice = null, last_dice = null,
     turn = (select min(ci) from ludo_players where room = p_room)
    where code = p_room;
 end $$;
